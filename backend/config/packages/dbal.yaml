@@ -1,0 +1,12 @@
+# Подключение к основной БД через DbalConnectionFactory
+# Для нескольких БД — добавить dbal.second, dbal.third и т.д.
+services:
+    # Основное подключение (MySQL)
+    dbal.main:
+        class: Doctrine\DBAL\Connection
+        factory: ['App\Factory\DbalConnectionFactory', 'create']
+        arguments:
+            - '%env(DATABASE_URL)%'
+
+    # Alias: дефолтное подключение → основная БД
+    Doctrine\DBAL\Connection: '@dbal.main'

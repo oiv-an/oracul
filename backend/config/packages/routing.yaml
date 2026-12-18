@@ -1,0 +1,11 @@
+framework:
+    router:
+        # Генерация URL вне HTTP-контекста (CLI-команды и т.п.)
+        default_uri: '%env(DEFAULT_URI)%'
+
+when@prod:
+    framework:
+        router:
+            # ⚠️ КРИТИЧНО для SPA catch-all (FrontendController):
+            # без этого regex-requirements в #[Route] на prod кидает исключение.
+            strict_requirements: null

@@ -1,0 +1,6 @@
+**/.env*
+**/node_modules
+**/vendor
+**/var
+**/.git
+backend/public/frontend

@@ -1,0 +1,31 @@
+services:
+  db:
+    image: mysql:8.4
+    environment:
+      MYSQL_RANDOM_ROOT_PASSWORD: 'yes'
+      MYSQL_DATABASE: oracul
+      MYSQL_USER: oracul
+      MYSQL_PASSWORD: ${DB_PASSWORD:?Run sh setup.sh first}
+    volumes:
+      - database:/var/lib/mysql
+    healthcheck:
+      test: ['CMD-SHELL', 'MYSQL_PWD="$${MYSQL_PASSWORD}" mysql -uoracul -D oracul -e "SELECT 1"']
+      interval: 5s
+      retries: 30
+      timeout: 4s
+  app:
+    build: .
+    env_file: backend/.env
+    environment:
+      DATABASE_URL: mysql://oracul:${DB_PASSWORD}@db:3306/oracul?charset=utf8mb4
+    ports: ['127.0.0.1:8788:80']
+    healthcheck:
+      test: ['CMD', 'php', '-r', 'exit(@file_get_contents("http://127.0.0.1/") === false ? 1 : 0);']
+      interval: 5s
+      retries: 12
+      timeout: 4s
+    depends_on:
+      db:
+        condition: service_healthy
+volumes:
+  database:
