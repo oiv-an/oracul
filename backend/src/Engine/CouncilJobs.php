@@ -170,9 +170,7 @@ final class CouncilJobs
             if (!$this->stillActive($r, $job) || ($r['state']['seat_status'][$seatId] ?? '') !== 'thinking') {
                 return;
             }
-            $this->roomService->append($r, Messages::seat($seat, $this->voiceFor($r, $seat), (string) $res['model'], 'initial', 1, (string) $res['content'], [
-                'searches' => $res['searches'],
-            ]));
+            $this->roomService->append($r, Messages::seat($seat, $this->voiceFor($r, $seat), (string) $res['model'], 'initial', 1, (string) $res['content'], self::turnMeta($res)));
             $r['state']['seat_status'][$seatId] = 'done';
             $r['state']['stage1']['ok'] = (int) ($r['state']['stage1']['ok'] ?? 0) + 1;
             $this->stage1Settled($r);
@@ -379,11 +377,13 @@ final class CouncilJobs
             $d['order'] = array_map(static fn(array $h): string => (string) $h['seat_id'], $hands);
             $d['intents'] = (object) $intents;
             $r['state']['disc'] = $d;
-            $this->roomService->append($r, Messages::event(
+            $evt = Messages::event(
                 'Круг ' . $next . ' из ' . (int) $poll['max'] . ' · ' . Messages::describeCycleBids($hands, $bids),
                 'discussion',
                 (int) $r['current_round']
-            ));
+            );
+            $evt['bids'] = $bids;
+            $this->roomService->append($r, $evt);
             $this->jobs->enqueue('discussion_bid', (int) $r['id'], [], '', (int) $r['run_id'], 0, 0, 3);
         });
     }
@@ -428,9 +428,8 @@ final class CouncilJobs
                 $spoken = (array) ($r['state']['disc']['spoken'] ?? []);
                 $spoken[$seatId] = ($spoken[$seatId] ?? 0) + 1;
                 $r['state']['disc']['spoken'] = $spoken;
-                $extra = [
+                $extra = self::turnMeta($res) + [
                     'intent' => (string) ($p['intent'] ?? ''),
-                    'searches' => $res['searches'],
                 ];
                 if ((int) ($p['cycle'] ?? 0) > 0) {
                     $extra['cycle'] = (int) $p['cycle'];
@@ -511,8 +510,7 @@ final class CouncilJobs
             }
             unset($r['state']['pending_replies'][$userUid]);
             $isPrivate = $mode !== 'public';
-            $extra = [
-                'searches' => $res['searches'],
+            $extra = self::turnMeta($res) + [
                 'visibility' => $isPrivate ? 'private' : 'public',
                 'reply_to_id' => $userUid,
             ];
@@ -567,7 +565,7 @@ final class CouncilJobs
             }
             $r['state']['seat_status'][$seatId] = 'done';
             $last = $this->summarySettled($r);
-            $this->roomService->append($r, Messages::seat($seat, $this->voiceFor($r, $seat), (string) $res['model'], 'summary', $round, (string) $res['content']), [
+            $this->roomService->append($r, Messages::seat($seat, $this->voiceFor($r, $seat), (string) $res['model'], 'summary', $round, (string) $res['content'], self::turnMeta($res)), [
                 'buttons' => $last ? 'end' : null,
             ]);
             if ($last) {
@@ -605,18 +603,27 @@ final class CouncilJobs
         if ($room === null || ($room['state']['phase'] ?? '') !== 'synthesis') {
             return;
         }
+        $p = $job['payload'];
+        $oracleModel = trim((string) ($p['oracle_model'] ?? ''))
+            ?: trim((string) ($room['settings']['oracle_model'] ?? ''))
+            ?: (string) ($room['seats'][0]['model'] ?? '');
+        $oracleEffort = trim((string) ($p['oracle_reasoning_effort'] ?? ''))
+            ?: trim((string) ($room['settings']['oracle_reasoning_effort'] ?? ''))
+            ?: (string) ($room['seats'][0]['reasoning_effort'] ?? '');
+
         $res = $this->council->synthesizeCouncil([
             'author_name' => $this->roomService->authorName($room),
             'question' => $room['question'],
             'history' => Messages::transcript($this->rooms->listPayloads($room['id'])),
-            'model' => (string) ($room['seats'][0]['model'] ?? ''),
+            'model' => $oracleModel,
+            'reasoning_effort' => $oracleEffort,
         ]);
 
         $this->roomService->mutate($room['id'], function (array &$r) use ($job, $res): void {
             if (!$this->stillActive($r, $job) || ($r['state']['phase'] ?? '') !== 'synthesis') {
                 return;
             }
-            $this->roomService->append($r, Messages::oracle((string) $res['model'], (int) $r['current_round'], (string) $res['content']), ['buttons' => 'end']);
+            $this->roomService->append($r, Messages::oracle((string) $res['model'], (int) $r['current_round'], (string) $res['content'], self::turnMeta($res)), ['buttons' => 'end']);
             $this->afterFinalStage($r, 'Итог готов');
         });
     }
@@ -702,5 +709,33 @@ final class CouncilJobs
         return (string) ($room['state']['voices'][$seat['seat_id']] ?? '')
             ?: (string) ($seat['persona']['voice_id'] ?? '')
             ?: Messages::DEFAULT_VOICE;
+    }
+
+    /**
+     * Extracts searches, reasoning trace, reasoning_effort and reasoning_tokens from a turn/synthesis result.
+     *
+     * @param array<string, mixed> $res
+     * @return array<string, mixed>
+     */
+    private static function turnMeta(array $res): array
+    {
+        $meta = [];
+        if (isset($res['searches']) && is_array($res['searches']) && $res['searches'] !== []) {
+            $meta['searches'] = $res['searches'];
+        }
+        $effort = trim((string) ($res['reasoning_effort'] ?? ''));
+        if ($effort !== '') {
+            $meta['reasoning_effort'] = $effort;
+        }
+        $reasoning = trim((string) ($res['reasoning'] ?? ''));
+        if ($reasoning !== '') {
+            $meta['reasoning'] = $reasoning;
+        }
+        $rTokens = (int) ($res['usage']['reasoning_tokens'] ?? 0);
+        if ($rTokens > 0) {
+            $meta['reasoning_tokens'] = $rTokens;
+        }
+
+        return $meta;
     }
 }

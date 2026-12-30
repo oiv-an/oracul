@@ -230,6 +230,8 @@ USER;
 USER;
         }
 
+        $reasoningEffort = ProxyClientService::sanitizeReasoningEffort($seat['reasoning_effort'] ?? ($payload['reasoning_effort'] ?? ''));
+
         $result = $this->proxyClient->chatWithWebSearch(
             $model,
             [
@@ -238,7 +240,8 @@ USER;
             ],
             $enableWebSearch,
             $phase === 'summary' ? 0.6 : 0.78,
-            $enableWebSearch ? 3 : 0
+            $enableWebSearch ? 3 : 0,
+            $reasoningEffort
         );
 
         $content = $result['content'];
@@ -251,7 +254,9 @@ USER;
             'round' => $roundNumber,
             'context_mode' => $contextMode,
             'model' => $result['model'],
+            'reasoning_effort' => $reasoningEffort,
             'content' => $passed ? '' : $content,
+            'reasoning' => $result['reasoning'],
             'passed' => $passed,
             'searches' => $result['searches'],
             'usage' => $result['usage'],
@@ -356,13 +361,15 @@ USER;
 
         $history = is_array($payload['history'] ?? null) ? $payload['history'] : [];
         $this->authorName = trim((string) ($payload['author_name'] ?? ''));
+        $bidEffort = self::capBidEffort(ProxyClientService::sanitizeReasoningEffort($seat['reasoning_effort'] ?? ''));
 
         $result = $this->proxyClient->chatWithWebSearch(
             $model,
             $this->buildBidMessages($question, $seat, $history),
             false,
             0.4,
-            0
+            0,
+            $bidEffort
         );
 
         $bid = $this->parseBid($result['content']);
@@ -374,6 +381,7 @@ USER;
             'action' => $bid['action'],
             'urgency' => $bid['urgency'],
             'intent' => $bid['intent'],
+            'reasoning' => $result['reasoning'],
             'model' => $result['model'],
         ];
     }
@@ -384,7 +392,7 @@ USER;
      *
      * @param list<array<string, mixed>> $seats
      * @param list<array<string, mixed>> $history
-     * @return list<array{seat_id: string, persona_name: string, action: string, urgency: int, intent: string, model: string, error: string}>
+     * @return list<array{seat_id: string, persona_name: string, action: string, urgency: int, intent: string, reasoning: string, model: string, error: string}>
      */
     public function bidMany(string $question, array $seats, array $history, string $authorName = '', int $nextCycle = 0, int $maxCycles = 0): array
     {
@@ -395,6 +403,7 @@ USER;
                 'model' => trim((string) ($seat['model'] ?? '')),
                 'messages' => $this->buildBidMessages($question, $seat, $history, $nextCycle, $maxCycles),
                 'temperature' => 0.4,
+                'reasoning_effort' => self::capBidEffort(ProxyClientService::sanitizeReasoningEffort($seat['reasoning_effort'] ?? '')),
             ];
         }
 
@@ -403,7 +412,7 @@ USER;
         $bids = [];
         foreach ($seats as $i => $seat) {
             $persona = is_array($seat['persona'] ?? null) ? $seat['persona'] : [];
-            $res = $raw[$i] ?? ['ok' => false, 'content' => '', 'model' => '', 'error' => 'no response'];
+            $res = $raw[$i] ?? ['ok' => false, 'content' => '', 'reasoning' => '', 'model' => '', 'error' => 'no response'];
             $bid = $res['ok'] ? $this->parseBid($res['content']) : ['action' => 'wait', 'urgency' => 1, 'intent' => ''];
             $bids[] = [
                 'seat_id' => (string) ($seat['seat_id'] ?? ''),
@@ -411,12 +420,18 @@ USER;
                 'action' => $bid['action'],
                 'urgency' => $bid['urgency'],
                 'intent' => $bid['intent'],
+                'reasoning' => $res['reasoning'] ?? '',
                 'model' => $res['model'],
                 'error' => $res['ok'] ? '' : mb_substr(explode("\n", $res['error'])[0], 0, 140),
             ];
         }
 
         return $bids;
+    }
+
+    private static function capBidEffort(string $effort): string
+    {
+        return in_array($effort, ['medium', 'high', 'xhigh', 'max'], true) ? 'low' : $effort;
     }
 
     /**
@@ -534,6 +549,7 @@ SYS;
 SYS;
 
         $userPrompt = "ВОПРОС АВТОРА:\n«{$question}»\n\nПОЛНАЯ СТЕНОГРАММА СОВЕТА:\n{$transcript}";
+        $reasoningEffort = ProxyClientService::sanitizeReasoningEffort($payload['reasoning_effort'] ?? '');
 
         $result = $this->proxyClient->chatWithWebSearch(
             $model,
@@ -543,12 +559,15 @@ SYS;
             ],
             false,
             0.5,
-            0
+            0,
+            $reasoningEffort
         );
 
         return [
             'model' => $result['model'],
+            'reasoning_effort' => $reasoningEffort,
             'content' => $result['content'],
+            'reasoning' => $result['reasoning'],
             'usage' => $result['usage'],
         ];
     }

@@ -104,7 +104,11 @@ final class RoomController
                     $this->roomService->startSummaries($room);
                     break;
                 case 'synthesis':
-                    $this->roomService->startSynthesis($room);
+                    $this->roomService->startSynthesis(
+                        $room,
+                        (string) ($body['oracle_model'] ?? ''),
+                        (string) ($body['oracle_reasoning_effort'] ?? '')
+                    );
                     break;
                 case 'stop':
                     $this->roomService->stop($room);
@@ -114,6 +118,17 @@ final class RoomController
                     break;
                 case 'settings':
                     $this->roomService->updateSettings($room, is_array($body['settings'] ?? null) ? $body['settings'] : []);
+                    break;
+                case 'seats':
+                    $this->roomService->updateSeats($room, is_array($body['seats'] ?? null) ? $body['seats'] : []);
+                    break;
+                case 'voice':
+                    $this->roomService->voiceMessages(
+                        $room,
+                        is_array($body['message_ids'] ?? null) ? array_map('strval', $body['message_ids']) : [],
+                        in_array($body['scope'] ?? '', ['all', 'conclusions', 'latest'], true) ? (string) $body['scope'] : 'all',
+                        (bool) ($body['telegram'] ?? true)
+                    );
                     break;
                 case 'delete':
                     if ($room['status'] === 'running') {

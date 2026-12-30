@@ -24,7 +24,7 @@ use Symfony\Component\Routing\Attribute\Route;
 final class FrontendController
 {
     #[Route('/', name: 'frontend_index', methods: ['GET'])]
-    #[Route('/{path}', name: 'frontend_catch_all', requirements: ['path' => '^(?!api(?:/|$)|frontend(?:/|$)).+'], methods: ['GET'])]
+    #[Route('/{path}', name: 'frontend_catch_all', requirements: ['path' => '^(?!api(?:/|$)|frontend(?:/|$)|mcp(?:/|$)).+'], methods: ['GET'])]
     public function index(): Response
     {
         $indexPath = dirname(__DIR__, 2) . '/public/frontend/index.html';

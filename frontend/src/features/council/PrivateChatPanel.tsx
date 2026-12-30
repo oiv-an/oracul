@@ -29,6 +29,7 @@ interface PrivateChatPanelProps {
   onError: (msg: string) => void
   onTextSelect: (e: MouseEvent<HTMLDivElement>) => void
   renderBody: (msg: CouncilMessage) => ReactNode
+  renderReasoning?: (msg: CouncilMessage) => ReactNode
   renderVoice: (msg: CouncilMessage) => ReactNode
 }
 
@@ -58,6 +59,7 @@ export function PrivateChatPanel({
   onError,
   onTextSelect,
   renderBody,
+  renderReasoning,
   renderVoice,
 }: PrivateChatPanelProps) {
   const [drafts, setDrafts] = useState<Record<string, string>>({})
@@ -173,6 +175,7 @@ export function PrivateChatPanel({
                 {m.quote_author && <span className="msg-quote-author"> — {m.quote_author}</span>}
               </blockquote>
             )}
+            {m.role !== 'user' && renderReasoning ? renderReasoning(m) : null}
             {m.role === 'user' ? <div className="msg-body plain">{m.content}</div> : renderBody(m)}
             {m.role === 'seat' && renderVoice(m)}
             <div className="pc-meta">

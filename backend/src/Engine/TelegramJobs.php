@@ -89,7 +89,9 @@ final class TelegramJobs
         $lines = [];
         foreach ($room['seats'] as $seat) {
             $p = $seat['persona'];
-            $lines[] = '- **' . $p['name'] . '**' . (($p['era'] ?? '') !== '' ? ' · ' . $p['era'] : '') . ' — `' . $seat['model'] . '`';
+            $eff = trim((string) ($seat['reasoning_effort'] ?? ''));
+            $modelBadge = $seat['model'] . ($eff !== '' ? ' · ' . $eff : '');
+            $lines[] = '- **' . $p['name'] . '**' . (($p['era'] ?? '') !== '' ? ' · ' . $p['era'] : '') . ' — `' . $modelBadge . '`';
         }
         $voice = match ((string) ($room['settings']['voice_mode'] ?? 'off')) {
             'all' => 'голосом озвучивается каждая речь',

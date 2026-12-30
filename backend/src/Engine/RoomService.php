@@ -370,15 +370,31 @@ final class RoomService
     /**
      * @param array<string, mixed> $room
      */
-    public function startSynthesis(array $room): void
+    public function startSynthesis(array $room, string $oracleModel = '', string $oracleReasoningEffort = ''): void
     {
         $this->assertCanSpend($room);
-        $this->mutate((int) $room['id'], function (array &$r): void {
+        $oracleModel = trim($oracleModel);
+        if ($oracleModel !== '' && !$this->proxy->isAllowedModel($oracleModel)) {
+            throw new \InvalidArgumentException('Модель Оракула недоступна. Проверьте провайдеров.');
+        }
+        $oracleReasoningEffort = ProxyClientService::sanitizeReasoningEffort($oracleReasoningEffort);
+
+        $this->mutate((int) $room['id'], function (array &$r) use ($oracleModel, $oracleReasoningEffort): void {
             $this->assertIdle($r);
             $r['status'] = 'running';
             $r['state']['phase'] = 'synthesis';
             $r['state']['phase_label'] = 'Оракул подводит итог...';
-            $this->jobs->enqueue('synthesis', (int) $r['id'], ['round' => (int) $r['current_round']], '', (int) $r['run_id'], 0, 0, 4);
+            if ($oracleModel !== '') {
+                $r['settings']['oracle_model'] = $oracleModel;
+            }
+            if ($oracleReasoningEffort !== '') {
+                $r['settings']['oracle_reasoning_effort'] = $oracleReasoningEffort;
+            }
+            $this->jobs->enqueue('synthesis', (int) $r['id'], [
+                'round' => (int) $r['current_round'],
+                'oracle_model' => $oracleModel,
+                'oracle_reasoning_effort' => $oracleReasoningEffort,
+            ], '', (int) $r['run_id'], 0, 0, 4);
         });
         $this->kicker->kick(1);
     }
@@ -421,18 +437,188 @@ final class RoomService
     }
 
     /**
-     * Updates room settings and remembers them as the user's defaults for new rooms.
+     * Updates room settings and optionally remembers them as the user's defaults for new rooms.
      *
      * @param array<string, mixed> $room
      * @param array<string, mixed> $patch
      */
-    public function updateSettings(array $room, array $patch): void
+    public function updateSettings(array $room, array $patch, bool $persistUserDefaults = true): void
     {
         $clean = UserRepository::sanitizeSettings($patch);
-        $this->mutate((int) $room['id'], function (array &$r) use ($clean): void {
+        if (\App\Service\AuthService::local()) {
+            $clean['telegram'] = false;
+        }
+        $openTopic = false;
+        $this->mutate((int) $room['id'], function (array &$r) use ($clean, &$openTopic): void {
+            $wasTg = (bool) ($r['settings']['telegram'] ?? true);
             $r['settings'] = array_merge($r['settings'], $clean);
+            if (!\App\Service\AuthService::local() && !$wasTg && (bool) ($r['settings']['telegram'] ?? false) && $r['tg_thread_id'] === null) {
+                $this->jobs->enqueue('tg_open', (int) $r['id'], [], 'tg:' . $r['id'], 0, 0, 20, 5);
+                $openTopic = true;
+            }
         });
-        $this->users->updateSettings((int) $room['owner_tg_id'], $clean);
+        if ($openTopic) {
+            $this->kicker->kick(1);
+        }
+        if ($persistUserDefaults) {
+            $this->users->updateSettings((int) $room['owner_tg_id'], $clean);
+        }
+    }
+
+    /**
+     * Live seat reconfiguration while a council room is idle (change models, reasoning_effort,
+     * personas, or add/remove seats before the next round, reply, or synthesis).
+     *
+     * @param array<string, mixed> $room
+     * @param list<mixed> $seats
+     */
+    public function updateSeats(array $room, array $seats): void
+    {
+        $cleanSeats = $this->sanitizeSeats($seats);
+        if (count($cleanSeats) < 2) {
+            throw new \InvalidArgumentException('За столом нужно минимум 2 участника');
+        }
+        $catalog = $this->personas->getVoiceCatalog();
+
+        $this->mutate((int) $room['id'], function (array &$r) use ($cleanSeats, $catalog): void {
+            $this->assertIdle($r);
+            $oldById = [];
+            foreach ($r['seats'] as $old) {
+                $oldById[(string) $old['seat_id']] = $old;
+            }
+
+            $freshCast = Messages::castVoices($cleanSeats, $catalog);
+            $oldVoices = is_array($r['state']['voices'] ?? null) ? $r['state']['voices'] : [];
+            $oldStatuses = is_array($r['state']['seat_status'] ?? null) ? $r['state']['seat_status'] : [];
+            $newVoices = [];
+            $newStatuses = [];
+
+            foreach ($cleanSeats as $s) {
+                $sid = (string) $s['seat_id'];
+                $prev = $oldById[$sid] ?? null;
+                $sameVoice = $prev !== null
+                    && ($prev['persona']['id'] ?? '') === ($s['persona']['id'] ?? '')
+                    && ($prev['persona']['voice_id'] ?? '') === ($s['persona']['voice_id'] ?? '');
+                $newVoices[$sid] = $sameVoice && isset($oldVoices[$sid])
+                    ? (string) $oldVoices[$sid]
+                    : ($freshCast[$sid] ?? (string) ($s['persona']['voice_id'] ?? Messages::DEFAULT_VOICE));
+                $newStatuses[$sid] = isset($oldStatuses[$sid]) ? (string) $oldStatuses[$sid] : 'idle';
+            }
+
+            $r['seats'] = $cleanSeats;
+            $r['state']['voices'] = $newVoices;
+            $r['state']['seat_status'] = $newStatuses;
+        });
+    }
+
+    /**
+     * Queues ElevenLabs voice synthesis (and optional Telegram voice message delivery) for existing
+     * speeches in a room, e.g. when voiceover was off initially and enabled later via MCP or UI.
+     *
+     * @param array<string, mixed> $room
+     * @param list<string> $messageUids empty = select automatically by $scope ('all' | 'conclusions' | 'latest')
+     * @return array{queued_tts: int, already_ready: int, queued_telegram: int, message_ids: list<string>}
+     */
+    public function voiceMessages(array $room, array $messageUids = [], string $scope = 'all', bool $deliverTelegram = true): array
+    {
+        $this->assertCanSpend($room);
+        if ($this->keys->tts() === null) {
+            throw new \DomainException('Озвучка недоступна: добавьте ключ ElevenLabs в раздел «Провайдеры».');
+        }
+
+        $wanted = array_values(array_unique(array_filter(array_map('trim', $messageUids))));
+        $queuedTts = 0;
+        $alreadyReady = 0;
+        $queuedTg = 0;
+        $touchedIds = [];
+        $openTopic = false;
+
+        $this->mutate((int) $room['id'], function (array &$r) use ($wanted, $scope, $deliverTelegram, &$queuedTts, &$alreadyReady, &$queuedTg, &$touchedIds, &$openTopic): void {
+            $rows = $this->rooms->listMessages((int) $r['id']);
+            $candidates = [];
+            foreach ($rows as $row) {
+                $msg = $row['payload'];
+                $role = (string) ($msg['role'] ?? '');
+                if (($role !== 'seat' && $role !== 'oracle') || trim((string) ($msg['content'] ?? '')) === '') {
+                    continue;
+                }
+                if ($wanted !== []) {
+                    if (in_array((string) $row['uid'], $wanted, true)) {
+                        $candidates[] = $row;
+                    }
+                    continue;
+                }
+                if (!Messages::isPublic($msg)) {
+                    continue;
+                }
+                if ($scope === 'conclusions' && !in_array($msg['phase'] ?? '', ['summary', 'synthesis'], true)) {
+                    continue;
+                }
+                $candidates[] = $row;
+            }
+            if ($wanted === [] && $scope === 'latest' && $candidates !== []) {
+                $candidates = [end($candidates)];
+            }
+
+            $tgEnabled = !\App\Service\AuthService::local() && $deliverTelegram && (bool) ($r['settings']['telegram'] ?? true);
+            if ($tgEnabled && $r['tg_thread_id'] === null && $candidates !== []) {
+                $this->jobs->enqueue('tg_open', (int) $r['id'], [], 'tg:' . $r['id'], 0, 0, 20, 5);
+                $openTopic = true;
+            }
+
+            foreach ($candidates as $row) {
+                $msg = $row['payload'];
+                $voiceId = (string) ($msg['voice_id'] ?? '') ?: Messages::DEFAULT_VOICE;
+                $cached = false;
+                try {
+                    $path = $this->proxy->ttsCachePath((string) $msg['content'], $voiceId);
+                    $cached = is_file($path) && filesize($path) > 0;
+                } catch (\InvalidArgumentException) {
+                    continue;
+                }
+
+                $dbId = (int) $row['db_id'];
+                $touchedIds[] = (string) $row['uid'];
+                $fields = [];
+
+                if ($cached) {
+                    $alreadyReady++;
+                    if ($row['voice_status'] !== 'ready') {
+                        $fields['voice_status'] = 'ready';
+                    }
+                } elseif ($row['voice_status'] !== 'pending') {
+                    $fields['voice_status'] = 'pending';
+                    $this->jobs->enqueue('tts', (int) $r['id'], ['message_id' => $dbId], 'mutex:tts', 0, 0, 5, 4);
+                    $queuedTts++;
+                }
+
+                $wantsTgVoice = $tgEnabled && Messages::isPublic($msg) && $row['tg_voice_message_id'] === null;
+                if ($wantsTgVoice && $row['tg_status'] !== 'pending') {
+                    $fields['tg_status'] = 'pending';
+                    $this->jobs->enqueue('tg_deliver', (int) $r['id'], [
+                        'message_id' => $dbId,
+                        'buttons' => null,
+                    ], 'tg:' . $r['id'], 0, 0, 10, 6);
+                    $queuedTg++;
+                }
+
+                if ($fields !== []) {
+                    $this->rooms->updateMessage($dbId, $fields, false);
+                }
+            }
+        });
+
+        $kicks = min(4, ($queuedTts > 0 ? 1 : 0) + ($queuedTg > 0 || $openTopic ? 1 : 0));
+        if ($kicks > 0) {
+            $this->kicker->kick($kicks);
+        }
+
+        return [
+            'queued_tts' => $queuedTts,
+            'already_ready' => $alreadyReady,
+            'queued_telegram' => $queuedTg,
+            'message_ids' => $touchedIds,
+        ];
     }
 
     /**
@@ -660,7 +846,12 @@ final class RoomService
             if ($persona['name'] === '') {
                 continue;
             }
-            $result[] = ['seat_id' => $seatId, 'persona' => $persona, 'model' => $model];
+            $entry = ['seat_id' => $seatId, 'persona' => $persona, 'model' => $model];
+            $effort = ProxyClientService::sanitizeReasoningEffort($seat['reasoning_effort'] ?? '');
+            if ($effort !== '') {
+                $entry['reasoning_effort'] = $effort;
+            }
+            $result[] = $entry;
         }
 
         return $result;

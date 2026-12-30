@@ -19,6 +19,8 @@ use Psr\Log\LoggerInterface;
  */
 final class ProxyClientService
 {
+    public const REASONING_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
     private const EXCLUDED_MODEL_PATTERNS = [
         'embed',
         'tts',
@@ -33,6 +35,16 @@ final class ProxyClientService
         'moderation',
         'rerank',
     ];
+
+    public static function sanitizeReasoningEffort(mixed $effort): string
+    {
+        if (!is_string($effort)) {
+            return '';
+        }
+        $clean = strtolower(trim($effort));
+
+        return in_array($clean, self::REASONING_EFFORTS, true) ? $clean : '';
+    }
 
     private readonly KeyRing $keys;
 
@@ -59,19 +71,19 @@ final class ProxyClientService
         foreach ($this->keys->providers() as $row) {
             $ids = $row['models'];
             if (!$ids) {
-                $ch = curl_init($row['base'].'/models');
-                curl_setopt_array($ch,[CURLOPT_HTTPHEADER=>['Authorization: Bearer '.$row['key']],CURLOPT_RETURNTRANSFER=>true,CURLOPT_TIMEOUT=>7]);
-                $json = json_decode((string)curl_exec($ch),true);
-                if (curl_getinfo($ch,CURLINFO_HTTP_CODE)!==200 || !is_array($json['data'] ?? null)) continue;
-                $ids = array_column($json['data'],'id');
+                $ch = curl_init($row['base'] . '/models');
+                curl_setopt_array($ch, [CURLOPT_HTTPHEADER => ['Authorization: Bearer ' . $row['key']], CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 7]);
+                $json = json_decode((string)curl_exec($ch), true);
+                if (curl_getinfo($ch, CURLINFO_HTTP_CODE) !== 200 || !is_array($json['data'] ?? null)) continue;
+                $ids = array_column($json['data'], 'id');
             }
             foreach ($ids as $id) {
                 if (!is_string($id) || !KeyRing::valid($id)) continue;
                 if (!$row['models']) foreach (self::EXCLUDED_MODEL_PATTERNS as $skip) {
-                    if (str_contains(strtolower($id),$skip)) continue 2;
+                    if (str_contains(strtolower($id), $skip)) continue 2;
                 }
-                $ref = $row['id'].'::'.$id;
-                if ($this->isAllowedModel($ref)) $all[$ref] = ['id'=>$ref,'label'=>$row['name'].' · '.$id,'provider'=>$row['name'],'recommended'=>false];
+                $ref = $row['id'] . '::' . $id;
+                if ($this->isAllowedModel($ref)) $all[$ref] = ['id' => $ref, 'label' => $row['name'] . ' · ' . $id, 'provider' => $row['name'], 'recommended' => false];
             }
         }
         return array_values($all);
@@ -84,6 +96,7 @@ final class ProxyClientService
      * @param list<array<string, mixed>> $messages
      * @return array{
      *   content: string,
+     *   reasoning: string,
      *   model: string,
      *   searches: list<array{query: string, provider: string, sources: list<array{title: string, url: string}>}>,
      *   usage: array<string, mixed>
@@ -95,20 +108,23 @@ final class ProxyClientService
         bool $enableWebSearch = true,
         float $temperature = 0.75,
         int $maxToolSteps = 3,
+        string $reasoningEffort = '',
     ): array {
         $enableWebSearch = $enableWebSearch && ($this->keys->exa() !== '' || $this->keys->parallel() !== '');
+        $reasoningEffort = self::sanitizeReasoningEffort($reasoningEffort);
 
         if (!$this->isAllowedModel($model)) {
             throw new \InvalidArgumentException($this->modelRejectedMessage($model));
         }
 
         $searches = [];
+        $reasoningSteps = [];
         $workingMessages = $messages;
         $tools = $enableWebSearch ? [$this->buildWebSearchToolSchema()] : [];
         $toolsAllowed = $enableWebSearch && !$this->isNativeSearchOnlyModel($model);
 
         // Usage of every request of the tool loop (each step re-sends the whole conversation)
-        $totalUsage = ['prompt_tokens' => 0, 'completion_tokens' => 0, 'total_tokens' => 0];
+        $totalUsage = ['prompt_tokens' => 0, 'completion_tokens' => 0, 'total_tokens' => 0, 'reasoning_tokens' => 0];
 
         for ($step = 0; $step <= $maxToolSteps; $step++) {
             $useToolsThisStep = $toolsAllowed && ($step < $maxToolSteps);
@@ -117,13 +133,15 @@ final class ProxyClientService
                 $model,
                 $workingMessages,
                 $useToolsThisStep ? $tools : [],
-                $temperature
+                $temperature,
+                false,
+                $reasoningEffort
             );
 
             // If a model does not support tool calling, retry immediately without tools
             if ($response['ok'] === false && $useToolsThisStep && $this->looksLikeToolsUnsupportedError($response['error'])) {
                 $toolsAllowed = false;
-                $response = $this->sendChatRequest($model, $workingMessages, [], $temperature);
+                $response = $this->sendChatRequest($model, $workingMessages, [], $temperature, false, $reasoningEffort);
             }
 
             if ($response['ok'] === false) {
@@ -141,12 +159,21 @@ final class ProxyClientService
                 throw new \RuntimeException('Empty completion response from model ' . $model);
             }
 
+            $stepReasoning = $this->extractReasoningText($choice);
+            if ($stepReasoning !== '') {
+                $reasoningSteps[] = $stepReasoning;
+            }
+
             $toolCalls = is_array($choice['tool_calls'] ?? null) ? $choice['tool_calls'] : [];
 
             if (!$useToolsThisStep || count($toolCalls) === 0) {
-                $text = $this->extractMessageText($choice);
+                [$text, $inlineThink] = $this->splitThinkTags($this->extractMessageText($choice));
+                if ($inlineThink !== '') {
+                    $reasoningSteps[] = $inlineThink;
+                }
                 return [
                     'content' => trim($text),
+                    'reasoning' => trim(implode("\n\n---\n\n", array_filter($reasoningSteps))),
                     'model' => (string) ($data['model'] ?? $model),
                     'searches' => $searches,
                     'usage' => $totalUsage,
@@ -219,8 +246,8 @@ final class ProxyClientService
      * Used for the cheap bids of the live discussion: every seat decides at the same time.
      * A failed request never throws: its result has ok=false and the error text.
      *
-     * @param list<array{model: string, messages: list<array<string, mixed>>, temperature: float}> $requests
-     * @return list<array{ok: bool, content: string, model: string, error: string}>
+     * @param list<array{model: string, messages: list<array<string, mixed>>, temperature: float, reasoning_effort?: string}> $requests
+     * @return list<array{ok: bool, content: string, reasoning: string, model: string, error: string}>
      */
     public function chatMany(array $requests, int $timeoutSeconds = 90): array
     {
@@ -236,20 +263,25 @@ final class ProxyClientService
                 $results[$i] = [
                     'ok' => false,
                     'content' => '',
+                    'reasoning' => '',
                     'model' => $model,
                     'error' => $this->modelRejectedMessage($model),
                 ];
                 continue;
             }
 
+            $effort = self::sanitizeReasoningEffort($req['reasoning_effort'] ?? '');
             $body = ['model' => $llm['model'], 'messages' => $req['messages'], 'stream' => false];
-            if (!$this->isReasoningFixedTempModel($llm['model'])) {
+            if ($effort !== '') {
+                $body['reasoning_effort'] = $effort;
+            }
+            if ($effort === '' && !$this->isReasoningFixedTempModel($llm['model'])) {
                 $body['temperature'] = (float) $req['temperature'];
             }
 
             $ch = curl_init($llm['base'] . '/chat/completions');
             if ($ch === false) {
-                $results[$i] = ['ok' => false, 'content' => '', 'model' => $model, 'error' => 'Failed to initialize cURL'];
+                $results[$i] = ['ok' => false, 'content' => '', 'reasoning' => '', 'model' => $model, 'error' => 'Failed to initialize cURL'];
                 continue;
             }
             curl_setopt_array($ch, [
@@ -277,6 +309,7 @@ final class ProxyClientService
 
         foreach ($handles as $i => $ch) {
             $model = (string) $requests[$i]['model'];
+            $effort = self::sanitizeReasoningEffort($requests[$i]['reasoning_effort'] ?? '');
             $raw = curl_multi_getcontent($ch);
             $http = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
             $err = curl_error($ch);
@@ -285,7 +318,7 @@ final class ProxyClientService
 
             $decoded = is_string($raw) && $raw !== '' ? json_decode($raw, true) : null;
             if (!is_array($decoded)) {
-                $results[$i] = ['ok' => false, 'content' => '', 'model' => $model, 'error' => 'Proxy network error: ' . ($err ?: 'HTTP ' . $http)];
+                $results[$i] = ['ok' => false, 'content' => '', 'reasoning' => '', 'model' => $model, 'error' => 'Proxy network error: ' . ($err ?: 'HTTP ' . $http)];
                 continue;
             }
             if ($http < 200 || $http >= 300 || isset($decoded['error'])) {
@@ -293,17 +326,21 @@ final class ProxyClientService
                     ? (string) ($decoded['error']['message'] ?? 'HTTP ' . $http)
                     : (is_string($decoded['error'] ?? null) ? $decoded['error'] : 'HTTP ' . $http);
 
-                // Rare: the model rejects a custom temperature — retry this one sequentially without it
-                if ($this->looksLikeTemperatureUnsupportedError($errMsg)) {
-                    $retry = $this->sendChatRequest($model, $requests[$i]['messages'], [], (float) $requests[$i]['temperature'], true);
+                if ($this->looksLikeTemperatureUnsupportedError($errMsg) || ($effort !== '' && $this->looksLikeReasoningUnsupportedError($errMsg))) {
+                    $retryEffort = $this->looksLikeReasoningUnsupportedError($errMsg) ? '' : $effort;
+                    $retry = $this->sendChatRequest($model, $requests[$i]['messages'], [], (float) $requests[$i]['temperature'], true, $retryEffort);
                     if ($retry['ok']) {
                         if (is_array($retry['data']['usage'] ?? null)) {
                             $this->meter?->llm($model, (string) ($retry['data']['model'] ?? $model), $retry['data']['usage']);
                         }
                         $choice = $retry['data']['choices'][0]['message'] ?? [];
+                        $choiceArr = is_array($choice) ? $choice : [];
+                        [$cleanTxt, $inlineThink] = $this->splitThinkTags($this->extractMessageText($choiceArr));
+                        $rTxt = trim($this->extractReasoningText($choiceArr) . ($inlineThink !== '' ? "\n" . $inlineThink : ''));
                         $results[$i] = [
                             'ok' => true,
-                            'content' => trim($this->extractMessageText(is_array($choice) ? $choice : [])),
+                            'content' => trim($cleanTxt),
+                            'reasoning' => $rTxt,
                             'model' => (string) ($retry['data']['model'] ?? $model),
                             'error' => '',
                         ];
@@ -311,7 +348,7 @@ final class ProxyClientService
                     }
                     $errMsg = $retry['error'];
                 }
-                $results[$i] = ['ok' => false, 'content' => '', 'model' => $model, 'error' => 'Provider HTTP '.$http];
+                $results[$i] = ['ok' => false, 'content' => '', 'reasoning' => '', 'model' => $model, 'error' => 'Provider HTTP ' . $http];
                 continue;
             }
 
@@ -319,9 +356,13 @@ final class ProxyClientService
                 $this->meter?->llm($model, (string) ($decoded['model'] ?? $model), $decoded['usage']);
             }
             $choice = $decoded['choices'][0]['message'] ?? null;
+            $choiceArr = is_array($choice) ? $choice : [];
+            [$cleanTxt, $inlineThink] = $this->splitThinkTags($this->extractMessageText($choiceArr));
+            $rTxt = trim($this->extractReasoningText($choiceArr) . ($inlineThink !== '' ? "\n" . $inlineThink : ''));
             $results[$i] = [
                 'ok' => is_array($choice),
-                'content' => is_array($choice) ? trim($this->extractMessageText($choice)) : '',
+                'content' => is_array($choice) ? trim($cleanTxt) : '',
+                'reasoning' => is_array($choice) ? $rTxt : '',
                 'model' => (string) ($decoded['model'] ?? $model),
                 'error' => is_array($choice) ? '' : 'Empty completion response',
             ];
@@ -489,7 +530,7 @@ final class ProxyClientService
         unset($ch);
 
         if (!is_string($audioBytes) || $audioBytes === '' || $status < 200 || $status >= 300) {
-            $this->logger->error('TTS synthesis failed', ['status'=>$status]);
+            $this->logger->error('TTS synthesis failed', ['status' => $status]);
             throw new \RuntimeException('TTS synthesis failed (HTTP ' . $status . ')');
         }
 
@@ -571,9 +612,11 @@ final class ProxyClientService
     {
         $in = (int) ($usage['prompt_tokens'] ?? $usage['input_tokens'] ?? 0);
         $out = (int) ($usage['completion_tokens'] ?? $usage['output_tokens'] ?? 0);
+        $reasoning = (int) ($usage['completion_tokens_details']['reasoning_tokens'] ?? $usage['reasoning_tokens'] ?? 0);
         $total['prompt_tokens'] += $in;
         $total['completion_tokens'] += $out;
         $total['total_tokens'] += $in + $out;
+        $total['reasoning_tokens'] = ($total['reasoning_tokens'] ?? 0) + $reasoning;
 
         return $total;
     }
@@ -641,15 +684,21 @@ final class ProxyClientService
         array $tools,
         float $temperature,
         bool $omitTemperature = false,
+        string $reasoningEffort = '',
     ): array {
         $llm = $this->keys->route($model);
+        $reasoningEffort = self::sanitizeReasoningEffort($reasoningEffort);
         $body = [
             'model' => $llm['model'],
             'messages' => $messages,
             'stream' => false,
         ];
 
-        if (!$omitTemperature && !$this->isReasoningFixedTempModel($llm['model'])) {
+        if ($reasoningEffort !== '') {
+            $body['reasoning_effort'] = $reasoningEffort;
+        }
+
+        if (!$omitTemperature && $reasoningEffort === '' && !$this->isReasoningFixedTempModel($llm['model'])) {
             $body['temperature'] = $temperature;
         }
 
@@ -711,19 +760,27 @@ final class ProxyClientService
                 $errMsg = $decoded['error'];
             }
 
+            if ($reasoningEffort !== '' && $this->looksLikeReasoningUnsupportedError($errMsg)) {
+                $this->logger->warning('Model rejected reasoning_effort, retrying without it', [
+                    'model' => $model,
+                    'effort' => $reasoningEffort,
+                ]);
+                return $this->sendChatRequest($model, $messages, $tools, $temperature, $omitTemperature, '');
+            }
+
             // Some upstream models reject a custom temperature: retry once without it
             if (isset($body['temperature']) && $this->looksLikeTemperatureUnsupportedError($errMsg)) {
                 $this->logger->warning('Model rejected temperature, retrying without it', [
                     'model' => $model,
-                    'error' => 'Provider HTTP '.$status,
+                    'error' => 'Provider HTTP ' . $status,
                 ]);
-                return $this->sendChatRequest($model, $messages, $tools, $temperature, true);
+                return $this->sendChatRequest($model, $messages, $tools, $temperature, true, $reasoningEffort);
             }
 
             return [
                 'ok' => false,
                 'data' => [],
-                'error' => ($tools && $this->looksLikeToolsUnsupportedError($errMsg) ? 'Tools unsupported: ' : '').'Provider HTTP '.$status,
+                'error' => ($tools && $this->looksLikeToolsUnsupportedError($errMsg) ? 'Tools unsupported: ' : '') . 'Provider HTTP ' . $status,
             ];
         }
 
@@ -771,7 +828,7 @@ final class ProxyClientService
         if (is_array($content)) {
             $parts = [];
             foreach ($content as $part) {
-                if (is_array($part) && isset($part['text']) && is_string($part['text'])) {
+                if (is_array($part) && isset($part['text']) && is_string($part['text']) && ($part['type'] ?? 'text') !== 'thinking') {
                     $parts[] = $part['text'];
                 }
             }
@@ -779,6 +836,67 @@ final class ProxyClientService
         }
 
         return '';
+    }
+
+    /**
+     * Extracts provider-returned internal reasoning / thinking summary from a Chat Completions message.
+     *
+     * @param array<string, mixed> $choiceMessage
+     */
+    private function extractReasoningText(array $choiceMessage): string
+    {
+        $chunks = [];
+        foreach (['reasoning_content', 'reasoning', 'thought'] as $field) {
+            $val = $choiceMessage[$field] ?? null;
+            if (is_string($val) && trim($val) !== '') {
+                $chunks[] = trim($val);
+            } elseif (is_array($val)) {
+                foreach ($val as $item) {
+                    if (is_string($item) && trim($item) !== '') {
+                        $chunks[] = trim($item);
+                    } elseif (is_array($item)) {
+                        $t = $item['thinking'] ?? $item['text'] ?? $item['summary'] ?? null;
+                        if (is_string($t) && trim($t) !== '') {
+                            $chunks[] = trim($t);
+                        }
+                    }
+                }
+            }
+        }
+        if (is_array($choiceMessage['content'] ?? null)) {
+            foreach ($choiceMessage['content'] as $part) {
+                if (is_array($part) && in_array($part['type'] ?? '', ['thinking', 'reasoning'], true)) {
+                    $t = $part['thinking'] ?? $part['text'] ?? null;
+                    if (is_string($t) && trim($t) !== '') {
+                        $chunks[] = trim($t);
+                    }
+                }
+            }
+        }
+
+        return implode("\n\n", array_values(array_unique($chunks)));
+    }
+
+    /**
+     * Separates inline `<think>...</think>` blocks emitted by open-weights / DeepSeek models.
+     *
+     * @return array{0: string, 1: string} [cleanText, extractedThinking]
+     */
+    private function splitThinkTags(string $text): array
+    {
+        if (!str_contains($text, '<think>')) {
+            return [$text, ''];
+        }
+        $thinks = [];
+        $clean = preg_replace_callback('/<think>([\s\S]*?)<\/think>/iu', static function (array $m) use (&$thinks): string {
+            $inner = trim($m[1]);
+            if ($inner !== '') {
+                $thinks[] = $inner;
+            }
+            return '';
+        }, $text);
+
+        return [trim((string) ($clean ?? $text)), implode("\n\n", $thinks)];
     }
 
     private function stripMarkdownForTts(string $markdown): string
@@ -797,6 +915,14 @@ final class ProxyClientService
         return str_contains(strtolower($error), 'temperature');
     }
 
+    private function looksLikeReasoningUnsupportedError(string $error): bool
+    {
+        $lower = strtolower($error);
+        return str_contains($lower, 'reasoning_effort')
+            || str_contains($lower, 'reasoning effort')
+            || str_contains($lower, 'thinking');
+    }
+
     private function looksLikeToolsUnsupportedError(string $error): bool
     {
         $lower = strtolower($error);
@@ -809,8 +935,12 @@ final class ProxyClientService
     /** A model ref may be called when one of the configured providers can serve it. */
     public function isAllowedModel(string $model): bool
     {
-        try { $this->keys->route($model); return true; }
-        catch (MissingKeysException) { return false; }
+        try {
+            $this->keys->route($model);
+            return true;
+        } catch (MissingKeysException) {
+            return false;
+        }
     }
 
     private function modelRejectedMessage(string $model): string
@@ -831,5 +961,4 @@ final class ProxyClientService
             || str_starts_with($lower, 'o3')
             || str_starts_with($lower, 'o4');
     }
-
 }

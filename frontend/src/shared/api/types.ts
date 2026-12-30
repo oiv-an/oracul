@@ -41,10 +41,13 @@ export type SeatStatus =
   | 'waiting'
   | 'passed'
 
+export type ReasoningEffort = '' | 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+
 export interface CouncilSeat {
   seat_id: string
   persona: Persona
   model: string
+  reasoning_effort?: ReasoningEffort
 }
 
 export interface SearchSource {
@@ -93,6 +96,7 @@ export interface SeatBid {
   action: BidAction
   urgency: number
   intent: string
+  reasoning?: string
 }
 
 /**
@@ -108,6 +112,9 @@ export interface CouncilMessage {
   color: string
   voice_id?: string
   model?: string
+  reasoning_effort?: ReasoningEffort
+  reasoning?: string
+  reasoning_tokens?: number
   phase: TurnPhase
   round: number
   content: string
@@ -152,6 +159,8 @@ export interface RoomSettings {
   max_cycles?: number
   /** deliver public speeches into the room's Telegram topic */
   telegram: boolean
+  oracle_model?: string
+  oracle_reasoning_effort?: ReasoningEffort
 }
 
 export type RoomStatus = 'idle' | 'running' | 'stopped'

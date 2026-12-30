@@ -100,11 +100,12 @@ final class Messages
     }
 
     /**
+     * @param array<string, mixed> $extra
      * @return array<string, mixed>
      */
-    public static function oracle(string $model, int $round, string $content): array
+    public static function oracle(string $model, int $round, string $content, array $extra = []): array
     {
-        return [
+        return array_merge([
             'id' => self::id('msg_oracle'),
             'role' => 'oracle',
             'persona_name' => 'Итоговый Вердикт Стола',
@@ -117,7 +118,7 @@ final class Messages
             'content' => $content,
             'created_at' => self::nowMs(),
             'visibility' => 'public',
-        ];
+        ], $extra);
     }
 
     /**

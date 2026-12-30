@@ -88,14 +88,17 @@ export function RoundTable({
             className={`seat-node ${status}`}
             style={customStyle}
             onClick={() => onSelectSeat(index)}
-            title={`${seat.persona.name} (${seat.model}) — нажмите, чтобы сменить гостя`}
+            title={`${seat.persona.name} (${seat.model}${seat.reasoning_effort ? ` · 🧠 ${seat.reasoning_effort}` : ''}) — нажмите, чтобы сменить гостя`}
           >
             <div className="seat-circle">
               <span>{seat.persona.initials}</span>
               {statusIcon && <span className="seat-status-dot">{statusIcon}</span>}
             </div>
             <div className="seat-name">{seat.persona.name}</div>
-            <div className="seat-model-tag">{seat.model}</div>
+            <div className="seat-model-tag">
+              {seat.model}
+              {seat.reasoning_effort ? ` · 🧠 ${seat.reasoning_effort}` : ''}
+            </div>
           </div>
         )
       })}

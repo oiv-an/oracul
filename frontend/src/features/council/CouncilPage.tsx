@@ -40,6 +40,7 @@ import type {
   ModelOption,
   Persona,
   PrivateContextMode,
+  ReasoningEffort,
   ReplyMode,
   RoomListItem,
   RoomSettings,
@@ -75,6 +76,17 @@ const VOICE_MODE_LABELS: Record<VoiceMode, string> = {
   all: 'Всё',
   conclusions: 'Только выводы',
 }
+
+const REASONING_EFFORT_OPTIONS: { value: ReasoningEffort; label: string }[] = [
+  { value: '', label: '🧠 авто' },
+  { value: 'none', label: '🧠 выкл (none)' },
+  { value: 'minimal', label: '🧠 мин (minimal)' },
+  { value: 'low', label: '🧠 низк (low)' },
+  { value: 'medium', label: '🧠 средн (medium)' },
+  { value: 'high', label: '🧠 глубок (high)' },
+  { value: 'xhigh', label: '🧠 xhigh' },
+  { value: 'max', label: '🧠 макс (max)' },
+]
 
 function loadVoiceMode(): VoiceMode {
   try {
@@ -606,8 +618,9 @@ export function CouncilPage() {
   const [running, setRunning] = useState(false)
   const [phaseLabel, setPhaseLabel] = useState('Ожидание вопроса')
   const [currentRound, setCurrentRound] = useState(0)
-  // The table of an open council is fixed on the server: «🆕 Новый вопрос» to change it
-  const seatsLocked = running || roomUid !== null
+  // Seats are locked only while a stage is actively running; when idle, seats/models/effort can be edited live
+  const seatsLocked = running
+  const questionLocked = running || roomUid !== null
 
   // Both text fields grow with the text and shrink back after sending; the asked question
   // stays compact at the top while the council talks
@@ -1052,13 +1065,23 @@ export function CouncilPage() {
     })()
   }, [messages, voiceStatus])
 
+  function commitSeats(nextSeats: CouncilSeat[]) {
+    setSeats(nextSeats)
+    const uid = roomUidRef.current
+    if (uid && !runningRef.current) {
+      void roomAction(uid, 'seats', { seats: nextSeats })
+        .then((room) => applyRoom(room))
+        .catch(handleApiError)
+    }
+  }
+
   function changeSeatCount(newCount: number) {
     if (seatsLocked || presets.length === 0) return
     const clamped = Math.max(2, Math.min(8, newCount))
     if (clamped === seats.length) return
 
     if (clamped < seats.length) {
-      setSeats(seats.slice(0, clamped))
+      commitSeats(seats.slice(0, clamped))
       return
     }
 
@@ -1076,12 +1099,24 @@ export function CouncilPage() {
         model: modelPool[i % modelPool.length],
       })
     }
-    setSeats([...seats, ...added])
+    commitSeats([...seats, ...added])
   }
 
   function updateSeatModel(index: number, modelId: string) {
-    setSeats((prev) =>
-      prev.map((s, idx) => (idx === index ? { ...s, model: modelId } : s))
+    commitSeats(seats.map((s, idx) => (idx === index ? { ...s, model: modelId } : s)))
+  }
+
+  function updateSeatEffort(index: number, effort: ReasoningEffort) {
+    commitSeats(
+      seats.map((s, idx) => {
+        if (idx !== index) return s
+        if (!effort) {
+          const rest = { ...s }
+          delete rest.reasoning_effort
+          return rest
+        }
+        return { ...s, reasoning_effort: effort }
+      })
     )
   }
 
@@ -1089,22 +1124,21 @@ export function CouncilPage() {
     if (isNewCustom) {
       setCustomPersonas((prev) => [persona, ...prev])
     }
-    setSeats((prev) =>
-      prev.map((s, idx) => (idx === index ? { ...s, persona } : s))
-    )
+    commitSeats(seats.map((s, idx) => (idx === index ? { ...s, persona } : s)))
     setPickerSeatIndex(null)
   }
 
-  /** Seats a fresh council for a sphere: random people, existing seats keep their models. */
+  /** Seats a fresh council for a sphere: random people, existing seats keep their models & reasoning effort. */
   function seatSphereCouncil(sphereId: string, count: number) {
     if (seatsLocked || presets.length === 0) return
     const people = pickSphereCouncil(sphereId, spheres, presets, count, seats.map((s) => s.persona.id))
     const modelPool = pickDiversifiedModels(models, people.length)
-    setSeats(
+    commitSeats(
       people.map((persona, idx) => ({
-        seat_id: `seat_${idx + 1}`,
+        seat_id: seats[idx]?.seat_id || `seat_${idx + 1}`,
         persona,
         model: seats[idx]?.model || modelPool[idx % modelPool.length],
+        ...(seats[idx]?.reasoning_effort ? { reasoning_effort: seats[idx].reasoning_effort } : {}),
       }))
     )
   }
@@ -1197,6 +1231,7 @@ export function CouncilPage() {
     voiceStatusRef.current = status
 
     setMessages(room.messages)
+    setSeats(room.seats)
     setVoiceStatus(status)
     setCosts(room.costs ?? {})
     setCostTotal(room.cost_total ?? null)
@@ -2189,6 +2224,23 @@ export function CouncilPage() {
           {msg.content}
         </ReactMarkdown>
       </div>
+    )
+  }
+
+  function renderReasoning(msg: CouncilMessage) {
+    const trace = msg.reasoning?.trim()
+    if (!trace) return null
+    const metaParts: string[] = []
+    if (msg.reasoning_effort) metaParts.push(`уровень ${msg.reasoning_effort}`)
+    if (msg.reasoning_tokens && msg.reasoning_tokens > 0) metaParts.push(`${formatTokens(msg.reasoning_tokens)} ток.`)
+    return (
+      <details className="msg-reasoning">
+        <summary className="msg-reasoning-summary">
+          <span>🧠 Рассуждения модели</span>
+          {metaParts.length > 0 && <span className="msg-reasoning-meta">{metaParts.join(' · ')}</span>}
+        </summary>
+        <div className="msg-reasoning-body">{trace}</div>
+      </details>
     )
   }
 
@@ -3236,19 +3288,34 @@ export function CouncilPage() {
                   })()}
                 </div>
 
-                <select
-                  className="model-select"
-                  value={seat.model}
-                  onChange={(e) => updateSeatModel(idx, e.target.value)}
-                  disabled={seatsLocked}
-                  title={seatsLocked ? 'Стол этого совета уже собран. «🆕 Новый вопрос» — собрать новый' : 'Модель ИИ для этого кресла'}
-                >
-                  {models.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.label}
-                    </option>
-                  ))}
-                </select>
+                <div className="seat-controls">
+                  <select
+                    className="model-select"
+                    value={seat.model}
+                    onChange={(e) => updateSeatModel(idx, e.target.value)}
+                    disabled={seatsLocked}
+                    title={seatsLocked ? 'Стол сейчас говорит — дождитесь завершения раунда' : 'Модель ИИ для этого кресла'}
+                  >
+                    {models.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    className="effort-select"
+                    value={seat.reasoning_effort ?? ''}
+                    onChange={(e) => updateSeatEffort(idx, e.target.value as ReasoningEffort)}
+                    disabled={seatsLocked}
+                    title="Глубина размышлений (reasoning_effort) для этой модели"
+                  >
+                    {REASONING_EFFORT_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
             ))}
           </div>
@@ -3265,10 +3332,10 @@ export function CouncilPage() {
                 placeholder="Задай вопрос или надиктуй идею голосом (например: «Хочу запустить AI-сервис по подписке за $19 без бюджета на рекламу — как выходить на первые $10k MRR?»)"
                 value={roomUid ? activeQuestion : question}
                 onChange={(e) => setQuestion(e.target.value)}
-                disabled={seatsLocked}
+                disabled={questionLocked}
               />
               <VoiceMicButton
-                disabled={seatsLocked}
+                disabled={questionLocked}
                 onTranscribed={(txt) =>
                   setQuestion((prev) => (prev ? `${prev} ${txt}` : txt))
                 }
@@ -3414,7 +3481,7 @@ export function CouncilPage() {
                               {isCurrent && <span className="msg-speaking-pill">🔊 говорит</span>}
                             </div>
                             <div className="msg-meta">
-                              {msg.model ? `${msg.model} · ` : ''}
+                              {msg.model ? `${msg.model}${msg.reasoning_effort ? ` (🧠 ${msg.reasoning_effort})` : ''} · ` : ''}
                               {msg.phase === 'initial'
                                 ? 'Первичное мнение'
                                 : msg.phase === 'synthesis'
@@ -3449,6 +3516,8 @@ export function CouncilPage() {
                       )}
 
                       {renderQuote(msg)}
+
+                      {msg.role !== 'user' && renderReasoning(msg)}
 
                       {msg.role === 'user' ? (
                         <div className="msg-body plain">{msg.content}</div>
@@ -3757,6 +3826,7 @@ export function CouncilPage() {
           onError={(m) => setError(m)}
           onTextSelect={(e) => handleTextSelect(e, 'private')}
           renderBody={renderMarkdownBody}
+          renderReasoning={renderReasoning}
           renderVoice={(m) => (
             <div className="pc-voice">
               {renderVoiceButton(m)}

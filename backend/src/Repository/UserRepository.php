@@ -130,6 +130,12 @@ final class UserRepository
         if (array_key_exists('telegram', $input)) {
             $out['telegram'] = (bool) $input['telegram'];
         }
+        if (isset($input['oracle_model']) && is_string($input['oracle_model'])) {
+            $out['oracle_model'] = mb_substr(trim($input['oracle_model']), 0, 128);
+        }
+        if (array_key_exists('oracle_reasoning_effort', $input)) {
+            $out['oracle_reasoning_effort'] = \App\Service\ProxyClientService::sanitizeReasoningEffort($input['oracle_reasoning_effort']);
+        }
 
         return $out;
     }

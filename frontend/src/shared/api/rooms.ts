@@ -1,5 +1,5 @@
 import { apiData } from './client'
-import type { Account, CouncilSeat, ReplyMode, RoomListItem, RoomSettings, ServerRoom } from './types'
+import type { Account, CouncilSeat, ReasoningEffort, ReplyMode, RoomListItem, RoomSettings, ServerRoom } from './types'
 
 /**
  * Server rooms API (thin WebApp client). The engine runs on the server: these calls only
@@ -15,6 +15,8 @@ export type RoomAction =
   | 'stop'
   | 'share'
   | 'settings'
+  | 'seats'
+  | 'voice'
   | 'delete'
 
 export interface RoomActionParams {
@@ -25,7 +27,13 @@ export interface RoomActionParams {
   quote_author?: string
   reply_to_id?: string
   message_id?: string
+  message_ids?: string[]
+  scope?: 'all' | 'conclusions' | 'latest'
+  telegram?: boolean
+  oracle_model?: string
+  oracle_reasoning_effort?: ReasoningEffort
   settings?: Partial<RoomSettings>
+  seats?: CouncilSeat[]
 }
 
 export async function listRooms(): Promise<{ rooms: RoomListItem[]; settings: RoomSettings; account?: Account }> {
